@@ -21,7 +21,7 @@ from .model import ParsedStatement, ParsedTx
 from .pdftext import Line
 
 # Bump when parsing changes so statements imported by an older version are re-read on startup.
-PARSER_VERSION = "generic-5"
+PARSER_VERSION = "generic-6"
 
 MONTHS = {
     "JAN": 1, "JANUARY": 1, "FEB": 2, "FEBRUARY": 2, "MAR": 3, "MARCH": 3, "APR": 4, "APRIL": 4,
@@ -35,10 +35,12 @@ _YEAR = r"((?:19|20)\d{2})(?![\d.,])"
 _DATE_FORMS = [
     ("ymd", re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")),
     ("dmy_name", re.compile(rf"(\d{{1,2}})[\s\-]?{_MON}\.?(?:[\s,\-]+{_YEAR})?", re.I)),
-    ("mdy_name", re.compile(rf"{_MON}\.?\s?(\d{{1,2}})\b(?:,?\s+{_YEAR})?", re.I)),
+    # "Sep 03", "Sep 03, 2026", and TD's "OCT 08/26" (two-digit year after a slash)
+    ("mdy_name", re.compile(rf"{_MON}\.?\s?(\d{{1,2}})\b(?:,?\s+{_YEAR}|/(\d{{2}})(?![\d/]))?", re.I)),
     ("mdy_num", re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")),
 ]
 
+_ANY_AMOUNT_TEXT = r"\(?-?\$?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}\)?(?:CR|DR|-)?"
 _AMOUNT = re.compile(r"(\(?\s?-?\s?\$?\s?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}\s?\)?(?:\s?(?:CR|DR|-))?)\s*$", re.I)
 
 SUMMARY_WORDS = re.compile(
@@ -89,7 +91,8 @@ def _date_from(kind: str, m: re.Match) -> tuple[int | None, int, int] | None:
     if kind == "dmy_name":
         return _mk(int(g[2]) if g[2] else None, MONTHS[g[1].upper()], int(g[0]))
     if kind == "mdy_name":
-        return _mk(int(g[2]) if g[2] else None, MONTHS[g[0].upper()], int(g[1]))
+        year = g[2] or g[3]
+        return _mk(int(year) if year else None, MONTHS[g[0].upper()], int(g[1]))
     a, b = int(g[0]), int(g[1])
     month, day = (b, a) if a > 12 else (a, b)  # Canadian statements mostly MM/DD; DD/MM when unambiguous
     return _mk(int(g[2]) if g[2] else None, month, day)
@@ -122,13 +125,39 @@ def match_leading_date(line: str) -> tuple[tuple[int | None, int, int] | None, s
 
 
 def find_dates(text: str) -> list[tuple[int, tuple[int | None, int, int]]]:
-    out = []
+    found = []
     for kind, rx in _DATE_FORMS:
         for m in rx.finditer(text):
             parts = _date_from(kind, m)
             if parts:
-                out.append((m.start(), parts))
-    return sorted(out)
+                found.append((m.start(), m.end(), parts))
+    # drop matches inside a longer one ("08/26" inside "OCT 08/26" isn't a date of its own)
+    out, last_end = [], -1
+    for start, end, parts in sorted(found, key=lambda f: (f[0], -f[1])):
+        if start >= last_end:
+            out.append((start, parts))
+            last_end = end
+    return out
+
+
+_TRAILING_DATE = re.compile(
+    rf"(?<=\d)\s+({_MON}\.?\s?(\d{{1,2}}))(?=(?:\s+{_ANY_AMOUNT_TEXT})*\s*$)", re.I)
+
+
+def match_trailing_date(line: str) -> tuple[tuple[int | None, int, int] | None, str]:
+    """A date printed after the row's amount, with only amounts after it (TD chequing:
+    "TD PAY 920.32 OCT22 970.32"). Returns (date parts, line with the date blanked out).
+
+    The date is replaced by spaces so character positions (used for columns) stay the same.
+    Requiring an amount before it keeps descriptions such as "PAYMENT DEC 5 25.00" from matching.
+    """
+    m = _TRAILING_DATE.search(line)
+    if not m:
+        return None, line
+    parts = _mk(None, MONTHS[m.group(2).upper()], int(m.group(3)))
+    if not parts:
+        return None, line
+    return parts, line[: m.start(1)] + " " * (m.end(1) - m.start(1)) + line[m.end(1):]
 
 
 def _resolve(parts: tuple[int | None, int, int], ref: date) -> date | None:
@@ -457,6 +486,10 @@ def _collect_entries(lines: list[Line], ref: date) -> list[dict]:
             pending = None
             continue
         parts, rest = match_leading_date(line)
+        if not parts:
+            parts, rest = match_trailing_date(line)
+            if parts:
+                line = rest  # same length, so positions still line up
         if parts:
             attach_trailing()  # the previous row is complete
             # a second (posting) date directly after the first, as on credit card statements
@@ -603,6 +636,9 @@ def _signed_transactions(entries: list[dict], st: ParsedStatement) -> list[Parse
         else:
             group.append(it)
             rows.append(it)
+    if st.closing_balance is None and not group and printed:
+        # no closing balance line (TD chequing): the last row's running balance is the closing one
+        st.closing_balance = -prev if liability and owed_negative else prev
     closing_col = to_column(st.closing_balance)
     tail = space * (closing_col - prev) if prev is not None and closing_col is not None else None
     if not _settle(group, tail, synthetic):
@@ -613,7 +649,8 @@ def _signed_transactions(entries: list[dict], st: ParsedStatement) -> list[Parse
     out: list[ParsedTx] = []
     extra = {id(s["after"]): s for s in synthetic}
     for r in rows:
-        out.append(ParsedTx(r["date"], r["desc"], round(r["sign"] * r["value"], 2)))
+        if r["value"] or id(r) in extra:  # skip 0.00 rows ("OPEN ACCOUNT 0.00")
+            out.append(ParsedTx(r["date"], r["desc"], round(r["sign"] * r["value"], 2)))
         if id(r) in extra:
             s = extra[id(r)]
             out.append(ParsedTx(s["date"], s["desc"], s["value"]))
